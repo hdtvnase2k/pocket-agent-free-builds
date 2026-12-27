@@ -203,9 +203,14 @@ jobs:
           fail() { echo "::error::$*"; exit 1; }
           apk=app/build/outputs/apk/free/release/app-free-release.apk
           [ -f "$apk" ] || fail "APK fehlt: $apk"
-          bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          # Feste Version: dieselben Build-Tools, mit denen AGP 9.4 baut und mit denen lokal geprüft wurde.
+          # Mit der neuesten Version auf dem Runner (37.0.0) fand der erste Lauf keine "Signer #1"-Zeile.
+          bt="$ANDROID_HOME/build-tools/36.0.0/"
+          [ -x "${bt}apksigner" ] || fail "Build-Tools 36.0.0 fehlen auf dem Runner"
+          echo "apksigner $("${bt}apksigner" --version), aapt2 $("${bt}aapt2" version 2>&1)"
 
           certs=$("${bt}apksigner" verify --print-certs "$apk") || fail "apksigner: Signatur ungültig"
+          echo "::group::apksigner verify --print-certs"; printf '%s\n' "$certs"; echo "::endgroup::"
           n=$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' <<<"$certs" || true)
           [ "$n" = 1 ] || fail "Erwartet genau einen Signer, gefunden: $n"
           cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$certs")
