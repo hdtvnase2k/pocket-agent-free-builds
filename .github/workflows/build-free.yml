@@ -1,0 +1,291 @@
+# Baut Pocket Agent Free aus dem neuesten signierten Upstream-Release, signiert die APK
+# mit dem eigenen Schlüssel und veröffentlicht sie als Release dieses Repos (Quelle für Obtainium).
+# Nutzt keine Actions von Dritten: nur die Shell des Runners, git, curl und die gh-CLI.
+name: Pocket Agent Free bauen
+
+on:
+  schedule:
+    - cron: "23 4 * * *" # täglich 04:23 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream-Tag, z. B. v0.2.2 (leer = neuestes Upstream-Release)"
+        required: false
+        default: ""
+      force:
+        description: "Auch bauen, wenn es das Release hier schon gibt (Dateien werden ersetzt)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: pocket-agent-free
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UPSTREAM: sovereign-edge/pocket-agent
+  # Gebaut wird nur ein Tag, den GitHub als gültig signiert verifiziert und dessen Signierer dieses Konto ist.
+  # Wechselt upstream der Signierer, bricht der Build mit einer Meldung ab: dann prüfen und hier anpassen.
+  SIGNER_EMAIL: 250202777+frenchtoastbig7-ux@users.noreply.github.com
+  APP_ID: com.sovereignedge.pocketagent.free
+  # SHA-256 des eigenen Signaturzertifikats. Öffentlich (steht in jeder APK), kein Geheimnis.
+  EXPECTED_CERT_SHA256: e6df103b53e914fae7bd4617a84115c28c60f494859337d11d3a4ca3fc703e1c
+  KEY_ALIAS: pocketagent
+
+jobs:
+  check:
+    name: Upstream prüfen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # nur für "Zeitplan aktiv halten"
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+      commit: ${{ steps.upstream.outputs.commit }}
+      exists: ${{ steps.upstream.outputs.exists }}
+      build: ${{ steps.upstream.outputs.build }}
+    steps:
+      - name: Upstream-Release und Tag-Signatur prüfen
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Unerwartetes Tag-Format: '$tag'"
+
+          ref=$(gh api "repos/$UPSTREAM/git/ref/tags/$tag")
+          [ "$(jq -r .object.type <<<"$ref")" = tag ] || fail "$tag ist kein annotierter (signierter) Tag"
+          obj=$(gh api "repos/$UPSTREAM/git/tags/$(jq -r .object.sha <<<"$ref")")
+          [ "$(jq -r .verification.verified <<<"$obj")" = true ] \
+            || fail "Signatur von $tag ist nicht verifiziert: $(jq -r .verification.reason <<<"$obj")"
+          signer=$(jq -r .tagger.email <<<"$obj")
+          [ "$signer" = "$SIGNER_EMAIL" ] || fail "$tag wurde von $signer signiert, erwartet: $SIGNER_EMAIL"
+          [ "$(jq -r .object.type <<<"$obj")" = commit ] || fail "$tag zeigt nicht auf einen Commit"
+          commit=$(jq -r .object.sha <<<"$obj")
+
+          exists=false
+          if err=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1 >/dev/null); then
+            exists=true
+          elif ! grep -q 'HTTP 404' <<<"$err"; then
+            fail "Abfrage der eigenen Releases fehlgeschlagen: $err"
+          fi
+          build=true
+          if [ "$exists" = true ] && [ "${FORCE:-false}" != true ]; then build=false; fi
+
+          { echo "tag=$tag"; echo "commit=$commit"; echo "exists=$exists"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Upstream $tag"
+            echo "- Commit: \`$commit\`"
+            echo "- Tag-Signatur: von GitHub verifiziert, Signierer \`$signer\`"
+            echo "- Release hier schon vorhanden: $exists – wird gebaut: $build"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # GitHub schaltet Zeitpläne in öffentlichen Repos nach 60 Tagen ohne Aktivität ab.
+      # Das erneute Aktivieren soll das verhindern; sonst kommt vorher eine Warnmail.
+      - name: Zeitplan aktiv halten
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build-free.yml/enable" || true
+
+  build:
+    name: Bauen, prüfen, veröffentlichen
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    # Die Secrets liegen im Environment "release", das nur für den Branch main freigegeben ist.
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+      EXISTS: ${{ needs.check.outputs.exists }}
+    steps:
+      - name: Quellcode am signierten Tag holen
+        run: |
+          set -euo pipefail
+          git clone --quiet --branch "$TAG" --depth 1 "https://github.com/$UPSTREAM.git" src
+          head=$(git -C src rev-parse HEAD)
+          [ "$head" = "$COMMIT" ] || { echo "::error::Geklont wurde $head, der Tag zeigt auf $COMMIT"; exit 1; }
+          git -C src submodule update --init --depth 1
+          git -C src submodule status
+
+      - name: Gradle-Wrapper gegen gradle.org prüfen
+        working-directory: src
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's#^distributionUrl=.*/gradle-\([0-9.]*\)-\(bin\|all\)\.zip$#\1#p' gradle/wrapper/gradle-wrapper.properties)
+          [ -n "$v" ] || { echo "::error::Gradle-Version im Wrapper nicht erkannt"; exit 1; }
+          want=$(curl -fsSL "https://services.gradle.org/distributions/gradle-$v-wrapper.jar.sha256")
+          have=$(sha256sum gradle/wrapper/gradle-wrapper.jar | cut -d' ' -f1)
+          [ "$have" = "$want" ] || { echo "::error::gradle-wrapper.jar weicht vom offiziellen Gradle $v ab"; exit 1; }
+          echo "gradle-wrapper.jar entspricht dem offiziellen Gradle $v ($have)"
+
+      - name: JDK 21 von Adoptium
+        run: |
+          set -euo pipefail
+          meta=$(curl -fsSL 'https://api.adoptium.net/v3/assets/latest/21/hotspot?architecture=x64&image_type=jdk&os=linux&vendor=eclipse')
+          url=$(jq -r '.[0].binary.package.link' <<<"$meta")
+          sum=$(jq -r '.[0].binary.package.checksum' <<<"$meta")
+          name=$(jq -r '.[0].release_name' <<<"$meta")
+          case "$url" in
+            https://github.com/adoptium/*) ;;
+            *) echo "::error::Unerwartete JDK-Quelle: $url"; exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/jdk.tar.gz" "$url"
+          echo "$sum  $RUNNER_TEMP/jdk.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/jdk"
+          tar -xzf "$RUNNER_TEMP/jdk.tar.gz" -C "$RUNNER_TEMP/jdk" --strip-components=1
+          echo "JAVA_HOME=$RUNNER_TEMP/jdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/jdk/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/jdk/bin/java" -version
+          echo "- JDK: $name (Adoptium, SHA-256 geprüft)" >> "$GITHUB_STEP_SUMMARY"
+
+      # Fehlende SDK-Pakete (Platform, Build-Tools, NDK, CMake in den Versionen des Projekts)
+      # lädt das Android-Gradle-Plugin selbst von Google nach.
+      - name: Android SDK des Runners einbinden
+        working-directory: src
+        run: |
+          set -euo pipefail
+          [ -d "${ANDROID_HOME:-}" ] || { echo "::error::ANDROID_HOME fehlt auf dem Runner"; exit 1; }
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ls "$ANDROID_HOME/licenses"
+
+      - name: Signierschlüssel bereitstellen
+        env:
+          PA_KEYSTORE_B64: ${{ secrets.PA_KEYSTORE_B64 }}
+          PA_STORE_PASSWORD: ${{ secrets.PA_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PA_KEYSTORE_B64" ] || [ -z "$PA_STORE_PASSWORD" ]; then
+            echo "::error::Secrets PA_KEYSTORE_B64 und PA_STORE_PASSWORD fehlen im Environment 'release'"
+            exit 1
+          fi
+          umask 077
+          ks="$RUNNER_TEMP/pocketagent-free.jks"
+          printf '%s' "$PA_KEYSTORE_B64" | base64 -d > "$ks"
+          mkdir -p "$HOME/.gradle"
+          {
+            echo "pocketagent.storeFile=$ks"
+            echo "pocketagent.storePassword=$PA_STORE_PASSWORD"
+            echo "pocketagent.keyAlias=$KEY_ALIAS"
+            echo "pocketagent.keyPassword=$PA_STORE_PASSWORD"
+          } > "$HOME/.gradle/gradle.properties"
+
+      - name: Unit-Tests und Release-Build
+        working-directory: src
+        run: |
+          set -euo pipefail
+          # Das Projekt legt die NDK-Version selbst fest; Vorgaben des Runners sollen nicht hineinfunken.
+          unset ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK ANDROID_NDK_LATEST_HOME
+          ./gradlew --no-daemon --console=plain :app:testFreeDebugUnitTest :app:assembleFreeRelease
+
+      - name: APK prüfen
+        working-directory: src
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          apk=app/build/outputs/apk/free/release/app-free-release.apk
+          [ -f "$apk" ] || fail "APK fehlt: $apk"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+
+          certs=$("${bt}apksigner" verify --print-certs "$apk") || fail "apksigner: Signatur ungültig"
+          n=$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' <<<"$certs" || true)
+          [ "$n" = 1 ] || fail "Erwartet genau einen Signer, gefunden: $n"
+          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$certs")
+          [ "$cert" = "$EXPECTED_CERT_SHA256" ] || fail "Unerwartetes Signaturzertifikat: $cert"
+
+          badging=$("${bt}aapt2" dump badging "$apk")
+          pkg=$(grep '^package:' <<<"$badging")
+          name=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$pkg")
+          vcode=$(sed -n "s/.* versionCode='\([^']*\)'.*/\1/p" <<<"$pkg")
+          vname=$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" <<<"$pkg")
+          [ "$name" = "$APP_ID" ] || fail "App-ID ist '$name' statt $APP_ID"
+          [ "$vname" = "${TAG#v}" ] || fail "versionName '$vname' passt nicht zu $TAG"
+          [[ "$vcode" =~ ^[0-9]+$ ]] || fail "versionCode ungültig: '$vcode'"
+          if grep -q '^application-debuggable' <<<"$badging"; then fail "APK ist debuggable"; fi
+          native=$(grep -E '^(alt-)?native-code:' <<<"$badging" || true)
+          [ "$native" = "native-code: 'arm64-v8a'" ] || fail "Unerwarteter Native-Code: $native"
+          abis=$(unzip -Z1 "$apk" | awk -F/ '$1 == "lib" { print $2 }' | sort -u | tr '\n' ' ')
+          [ "$abis" = "arm64-v8a " ] || fail "Unerwartete ABIs in lib/: $abis"
+
+          manifest=$("${bt}aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+          if grep -qE ':(debuggable|testOnly)\(' <<<"$manifest"; then fail "Manifest setzt debuggable oder testOnly"; fi
+          cleartext=$(grep -oE 'usesCleartextTraffic\([^)]*\)=[^ ]*' <<<"$manifest" | sed 's/([^)]*)//' || true)
+          nsc=$(grep -oE 'networkSecurityConfig\([^)]*\)=[^ ]*' <<<"$manifest" | sed 's/([^)]*)//' || true)
+
+          tests=$(python3 -I - app/build/test-results/testFreeDebugUnitTest <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          t = f = e = s = 0
+          for p in glob.glob(sys.argv[1] + "/*.xml"):
+              r = ET.parse(p).getroot()
+              t += int(r.get("tests")); f += int(r.get("failures"))
+              e += int(r.get("errors")); s += int(r.get("skipped"))
+          print(f"{t} bestanden" if t and not (f or e) else f"{t} Tests, {f} Fehlschläge, {e} Fehler", f"({s} übersprungen)")
+          PY
+          )
+          sha=$(sha256sum "$apk" | cut -d' ' -f1)
+
+          {
+            echo "| Prüfung | Ergebnis |"
+            echo "|---|---|"
+            echo "| App-ID | \`$name\` |"
+            echo "| Version | $vname (versionCode $vcode) |"
+            echo "| Signaturzertifikat SHA-256 | \`$cert\` |"
+            echo "| APK SHA-256 | \`$sha\` |"
+            echo "| Native Bibliotheken | nur $abis|"
+            echo "| debuggable | nein |"
+            echo "| usesCleartextTraffic | ${cleartext:-nicht gesetzt} |"
+            echo "| networkSecurityConfig | ${nsc:-nicht gesetzt} |"
+            echo "| Unit-Tests (testFreeDebugUnitTest) | $tests |"
+            echo "| Upstream-Commit | \`$COMMIT\` |"
+          } > "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v=${TAG#v}
+          out="$RUNNER_TEMP/release"
+          apk="pocket-agent-free-$v.apk"
+          mkdir -p "$out"
+          cp src/app/build/outputs/apk/free/release/app-free-release.apk "$out/$apk"
+          (cd "$out" && sha256sum "$apk" > "$apk.sha256")
+          cp src/LICENSE "$out/LICENSE"
+          cp src/NOTICE "$out/NOTICE"
+          {
+            echo "Inoffizieller Build von **Pocket Agent Free $v** aus dem signierten Upstream-Tag [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG), mit eigenem Schlüssel signiert."
+            echo
+            cat "$RUNNER_TEMP/report.md"
+            echo
+            echo "Quellcode: https://github.com/$UPSTREAM/tree/$COMMIT · Lizenz: Apache-2.0 (LICENSE und NOTICE liegen bei)."
+          } > "$RUNNER_TEMP/notes.md"
+          if [ "$EXISTS" = true ]; then
+            gh release upload "$TAG" "$out"/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$out"/* --repo "$GITHUB_REPOSITORY" \
+              --title "Pocket Agent Free $v" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Schlüssel vom Runner entfernen
+        if: always()
+        run: rm -f "$RUNNER_TEMP/pocketagent-free.jks" "$HOME/.gradle/gradle.properties"
